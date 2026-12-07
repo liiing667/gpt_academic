@@ -15,6 +15,7 @@ from llama_index.core.response_synthesizers import TreeSummarize
 from llama_index.core import StorageContext
 from llama_index.vector_stores.milvus import MilvusVectorStore
 from crazy_functions.rag_fns.llama_index_worker import LlamaIndexRagWorker
+from crazy_functions.rag_fns.doc_identity import RevisionManifest
 
 DEFAULT_QUERY_GENERATION_PROMPT = """\
 Now, you have context information as below:
@@ -45,18 +46,32 @@ class MilvusSaveLoad():
         return True
 
     def save_to_checkpoint(self, checkpoint_dir=None):
+        if checkpoint_dir is None: checkpoint_dir = self.checkpoint_dir
+        # Milvus manages its own database file; we only persist the revision
+        # manifest and apply the same stale-generation guard as the Simple store.
+        current_manifest = RevisionManifest.load(checkpoint_dir)
+        if current_manifest.generation != self.manifest.generation:
+            logger.warning(
+                f"skip saving stale Milvus checkpoint: on-disk generation "
+                f"{current_manifest.generation} != in-memory {self.manifest.generation}"
+            )
+            return False
         logger.info(f'saving vector store to: {checkpoint_dir}')
-        # if checkpoint_dir is None: checkpoint_dir = self.checkpoint_dir
-        # self.vs_index.storage_context.persist(persist_dir=checkpoint_dir)
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        self.manifest.save()
+        return True
 
     def load_from_checkpoint(self, checkpoint_dir=None):
         if checkpoint_dir is None: checkpoint_dir = self.checkpoint_dir
+        self.manifest = RevisionManifest.load(checkpoint_dir)
         if self.does_checkpoint_exist(checkpoint_dir=checkpoint_dir):
             logger.info('loading checkpoint from disk')
             from llama_index.core import StorageContext, load_index_from_storage
             storage_context = StorageContext.from_defaults(persist_dir=checkpoint_dir)
             try:
                 self.vs_index = load_index_from_storage(storage_context, embed_model=self.embed_model)
+                # revoke any document nodes that are no longer live in the manifest
+                self.reconcile_with_manifest()
                 return self.vs_index
             except:
                 return self.create_new_vs(checkpoint_dir)
@@ -74,7 +89,13 @@ class MilvusSaveLoad():
         return index
 
     def purge(self):
+        # advance the revision epoch first so revoked material can never return,
+        # then swap the Milvus collection with an empty (overwrite=True) one.
+        generation = self.manifest.mark_purged()
         self.vs_index = self.create_new_vs(self.checkpoint_dir, overwrite=True)
+        os.makedirs(self.checkpoint_dir, exist_ok=True)
+        self.manifest.generation = generation
+        self.manifest.save()
 
 class MilvusRagWorker(MilvusSaveLoad, LlamaIndexRagWorker):
 
@@ -83,6 +104,7 @@ class MilvusRagWorker(MilvusSaveLoad, LlamaIndexRagWorker):
         self.embed_model = OpenAiEmbeddingModel(llm_kwargs)
         self.user_name = user_name
         self.checkpoint_dir = checkpoint_dir
+        self.manifest = RevisionManifest(checkpoint_dir)
         if auto_load_checkpoint:
             self.vs_index = self.load_from_checkpoint(checkpoint_dir)
         else:

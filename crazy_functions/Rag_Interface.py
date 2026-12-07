@@ -17,30 +17,74 @@ REMEMBER_PREVIEW = 1000
 @CatchException
 def handle_document_upload(files: List[str], llm_kwargs, plugin_kwargs, chatbot, history, system_prompt, user_request, rag_worker):
     """
-    Handles document uploads by extracting text and adding it to the vector store.
+    Handles document uploads: each document is extracted as page segments and
+    imported under a fresh revision id, so every segment is independently
+    citable back to its source page. Re-importing the same file replaces the
+    previous revision instead of duplicating it.
     """
-    from llama_index.core import Document
-    from crazy_functions.rag_fns.rag_file_support import extract_text, supports_format
+    from crazy_functions.rag_fns.rag_file_support import extract_pages, supports_format
     user_name = chatbot.get_user()
     checkpoint_dir = get_log_folder(user_name, plugin_name='experimental_rag')
 
     for file_path in files:
         try:
             validate_path_safety(file_path, user_name)
-            text = extract_text(file_path)
-            if text is None:
+            pages = extract_pages(file_path)
+            if pages is None:
                 chatbot.append(
                     [f"上传文件: {os.path.basename(file_path)}", f"文件解析失败，无法提取文本内容，请更换文件。失败原因可能为：1.文档格式过于复杂；2. 不支持的文件格式，支持的文件格式后缀有:" + ", ".join(supports_format)])
-            else:
+            elif isinstance(pages, str):
                 chatbot.append(
-                    [f"上传文件: {os.path.basename(file_path)}", f"上传文件前50个字符为:{text[:50]}。"])
-                document = Document(text=text, metadata={"source": file_path})
-                rag_worker.add_documents_to_vector_store([document])
-                chatbot.append([f"上传文件: {os.path.basename(file_path)}", "文件已成功添加到知识库。"])
+                    [f"上传文件: {os.path.basename(file_path)}", pages + "，支持的文件格式后缀有:" + ", ".join(supports_format)])
+            else:
+                preview_text = pages[0]["text"][:50] if pages else ""
+                chatbot.append(
+                    [f"上传文件: {os.path.basename(file_path)}",
+                     f"共抽取 {len(pages)} 个页段，首页前50个字符为:{preview_text}。"])
+                # page-level import: stable segment ids + revision identity
+                record = rag_worker.import_document_pages(file_path, pages)
+                revision_id = record["gptac_revision_id"]
+                chatbot.append(
+                    [f"上传文件: {os.path.basename(file_path)}",
+                     f"文件已按页段添加到知识库（{len(pages)} 页，修订身份 {revision_id}）。"])
         except Exception as e:
             report_exception(chatbot, history, a=f"处理文件: {file_path}", b=str(e))
 
     yield from update_ui(chatbot=chatbot, history=history)  # 刷新界面
+
+
+def _format_retrieval_preview(rag_worker, query: str) -> str:
+    """Render page segments + source provenance for the retrieval-preview UI."""
+    rows = rag_worker.retrieval_preview(query)
+    if not rows:
+        return "未召回到任何页段。"
+    lines = [f"检索预览（查询：{query}），共 {len(rows)} 条："]
+    for i, row in enumerate(rows, start=1):
+        if row.get("gptac_kind") == "doc_page":
+            cite = row.get("citation_label", "")
+            lines.append(
+                f"\nNo.{i} {cite}\n"
+                f"  来源: {row.get('gptac_source')} | 页段ID: {row.get('gptac_segment_id')}\n"
+                f"  内容: {row.get('text', '')[:120]}"
+            )
+        else:
+            lines.append(f"\nNo.{i} (对话记忆)\n  内容: {row.get('text', '')[:120]}")
+    return "\n".join(lines)
+
+
+def _format_knowledge_list(rag_worker) -> str:
+    """Render the persisted knowledge list (used after reopening)."""
+    rows = rag_worker.list_knowledge()
+    if not rows:
+        return "知识库为空（无任何文档修订）。"
+    lines = [f"当前知识库共 {len(rows)} 份文档："]
+    for i, row in enumerate(rows, start=1):
+        lines.append(
+            f"{i}. {row['gptac_file_name']} | 修订 {row['gptac_revision_id']} | "
+            f"{row['gptac_page_count']} 页 / {row['segment_count']} 个页段 | "
+            f"来源 {row['gptac_source']}"
+        )
+    return "\n".join(lines)
 
 
 
@@ -91,8 +135,33 @@ def Rag问答(txt, llm_kwargs, plugin_kwargs, chatbot, history, system_prompt, u
     elif txt == "清空向量数据库":
         chatbot.append([txt, f'正在清空 ({current_context}) ...'])
         yield from update_ui(chatbot=chatbot, history=history)  # 刷新界面
-        rag_worker.purge_vector_store()
-        yield from update_ui_latest_msg('已清空', chatbot, history, delay=0)  # 刷新界面
+        # The purge is transactional at the manifest level: the revision epoch
+        # is advanced and the in-memory index swapped first. Disk cleanup errors
+        # (permission, open handle) are reported but cannot leave the old
+        # material live or let it come back on the next save / reopen.
+        try:
+            rag_worker.purge_vector_store()
+            remaining = len(rag_worker.list_knowledge())
+            msg = f'已清空，当前知识库剩余文档 {remaining} 份（旧修订已全部撤销，重开后不会复活）。'
+        except Exception as e:
+            report_exception(chatbot, history, a="清空向量数据库", b=str(e))
+            msg = '清空过程中磁盘清理出现异常，但旧修订已在清单中撤销；将在下次保存/重开时自动对账删除残留节点。'
+        yield from update_ui_latest_msg(msg, chatbot, history, delay=0)  # 刷新界面
+        return
+
+    elif txt.startswith("检索预览"):
+        # 检索预览:<query> -> page segments with source provenance
+        query = txt.split(":", 1)[-1].strip("： ").strip() if ("：" in txt or ":" in txt) else ""
+        chatbot.append([txt, '正在生成检索预览 ...'])
+        yield from update_ui(chatbot=chatbot, history=history)  # 刷新界面
+        yield from update_ui_latest_msg(
+            _format_retrieval_preview(rag_worker, query or " "),
+            chatbot, history, delay=0, msg=tip)
+        return
+
+    elif txt == "知识列表":
+        chatbot.append([txt, _format_knowledge_list(rag_worker)])
+        yield from update_ui(chatbot=chatbot, history=history)  # 刷新界面
         return
 
     # 3. Normal Q&A processing
@@ -124,9 +193,26 @@ def Rag问答(txt, llm_kwargs, plugin_kwargs, chatbot, history, system_prompt, u
     else:
         i_say_to_remember = i_say = txt_clip
 
-    # 6. Search vector store and build prompts
+    # 6. Search vector store and build prompts.
+    # Nodes are filtered against the live revision manifest both at retrieval
+    # time and inside build_prompt, so an answer being generated cannot keep
+    # quoting a revision that gets purged / replaced mid-flight.
     nodes = rag_worker.retrieve_from_store_with_query(i_say)
     prompt = rag_worker.build_prompt(query=i_say, nodes=nodes)
+    # Build the citation footer from the *surviving* nodes only.
+    citation_lines = []
+    for n in rag_worker.filter_live_nodes(nodes):
+        meta = getattr(n, "metadata", None) or {}
+        if meta.get("gptac_kind") == "doc_page":
+            resolved = rag_worker.resolve_citation(meta["gptac_segment_id"])
+            if resolved is not None:
+                citation_lines.append(
+                    f'{resolved["citation_label"]} -> {resolved["gptac_source"]}'
+                    f'#page={resolved["gptac_page_number"]}'
+                    f'&segment={resolved["gptac_segment_id"]}'
+                )
+    citation_footer = "\n\n引用来源（可定位到当时来源页）:\n" + "\n".join(citation_lines) \
+        if citation_lines else ""
     # 7. Query language model
     if len(chatbot) != 0:
         chatbot.pop(-1)  # Pop temp chat, because we are going to add them again inside `request_gpt_model_in_new_thread_with_ui_alive`
@@ -150,4 +236,5 @@ def Rag问答(txt, llm_kwargs, plugin_kwargs, chatbot, history, system_prompt, u
     history.extend([i_say, model_say])
 
     # 9. Final UI Update
-    yield from update_ui_latest_msg(model_say, chatbot, history, delay=0, msg=tip)
+    yield from update_ui_latest_msg(
+        model_say + citation_footer, chatbot, history, delay=0, msg=tip)

@@ -1,5 +1,6 @@
 import subprocess
 import os
+from typing import Any, Dict, List, Optional
 
 supports_format = ['.csv', '.docx', '.epub', '.ipynb',  '.mbox', '.md', '.pdf',  '.txt', '.ppt', '.pptm', '.pptx', '.bat']
 
@@ -28,8 +29,34 @@ def convert_to_markdown(file_path: str) -> str:
 
     return file_path
 
-# 修改后的 extract_text 函数，结合 SimpleDirectoryReader 和自定义解析逻辑
-def extract_text(file_path):
+def _page_from_reader_document(index: int, doc: Any) -> Dict[str, Any]:
+    """Convert one SimpleDirectoryReader Document into a page-segment dict."""
+    text = getattr(doc, "text", "") or ""
+    metadata = getattr(doc, "metadata", None) or {}
+    # llama_index readers expose ``page_label`` for paginated formats (pdf, pptx ...)
+    page_label = metadata.get("page_label") if isinstance(metadata, dict) else None
+    try:
+        page_number = int(page_label) if page_label is not None else index + 1
+    except (TypeError, ValueError):
+        page_number = index + 1
+    return {
+        "page_number": page_number,
+        "page_label": str(page_label) if page_label is not None else str(index + 1),
+        "text": text,
+        "char_start": 0,
+        "char_end": len(text),
+    }
+
+
+def extract_pages(file_path: str) -> Optional[List[Dict[str, Any]]]:
+    """
+    Extract a document as a list of page segments instead of one flat string.
+
+    Each segment keeps its own page label / ordinal, so the downstream importer
+    can build traceable, individually citable nodes. Empty pages are skipped.
+    Returns ``None`` when parsing fails and a marker string when the format is
+    unsupported.
+    """
     from llama_index.core import SimpleDirectoryReader
     _, ext = os.path.splitext(file_path.lower())
 
@@ -40,9 +67,30 @@ def extract_text(file_path):
             print(f"Extracting text from {file_path} using SimpleDirectoryReader")
             documents = reader.load_data()
             print(f"Complete: Extracting text from {file_path} using SimpleDirectoryReader")
-            buffer = [ doc.text for doc in documents ]
-            return '\n'.join(buffer)
+            pages = [
+                _page_from_reader_document(index, doc)
+                for index, doc in enumerate(documents)
+            ]
+            pages = [page for page in pages if (page.get("text") or "").strip()]
+            if not pages:
+                return None
+            # renumber ordinals after dropping empty pages
+            for ordinal, page in enumerate(pages, start=1):
+                page["page_number"] = ordinal
+            return pages
         except Exception as e:
-            pass
+            print(f"extract_pages failed for {file_path}: {e}")
+            return None
     else:
         return '格式不支持'
+
+
+# Backward-compatible flat extraction; page-aware callers should use extract_pages.
+def extract_text(file_path):
+    pages = extract_pages(file_path)
+    if pages is None:
+        return None
+    if isinstance(pages, str):
+        # unsupported-format marker
+        return pages
+    return '\n'.join(page["text"] for page in pages)
