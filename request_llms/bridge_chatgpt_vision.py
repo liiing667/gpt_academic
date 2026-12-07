@@ -15,6 +15,7 @@ import requests
 import base64
 import glob
 from loguru import logger
+from shared_utils.streaming import decode_single_sse_chunk
 from toolbox import get_conf, update_ui, is_any_api_key, select_api_key, what_keys, clip_history, trimmed_format_exc, is_the_upload_folder, \
     update_ui_latest_msg, get_max_token, encode_image, have_any_recent_upload_image_files, log_chat
 
@@ -43,20 +44,31 @@ def get_full_error(chunk, stream_response):
 
 def decode_chunk(chunk):
     # 提前读取一些信息 （用于判断异常）
-    chunk_decoded = chunk.decode()
+    chunk_decoded, event, interpreted = decode_single_sse_chunk(chunk)
     chunkjson = None
-    has_choices = False
-    choice_valid = False
-    has_content = False
-    has_role = False
-    try:
-        chunkjson = json.loads(chunk_decoded[6:])
-        has_choices = 'choices' in chunkjson
-        if has_choices: choice_valid = (len(chunkjson['choices']) > 0)
-        if has_choices and choice_valid: has_content = "content" in chunkjson['choices'][0]["delta"]
-        if has_choices and choice_valid: has_role = "role" in chunkjson['choices'][0]["delta"]
-    except:
-        pass
+    if interpreted.kind == "error":
+        chunkjson = {"error": {"message": interpreted.error or interpreted.raw_data}}
+    elif interpreted.kind in {"chunk", "done"}:
+        delta = {}
+        if interpreted.content:
+            delta["content"] = interpreted.content
+        if interpreted.reasoning_content:
+            delta["reasoning_content"] = interpreted.reasoning_content
+        chunkjson = {
+            "choices": [
+                {"delta": delta, "finish_reason": interpreted.finish_reason}
+            ],
+            "_stream_event": interpreted.kind,
+        }
+    has_choices = bool(chunkjson and "choices" in chunkjson)
+    choice_valid = bool(has_choices and len(chunkjson["choices"]) > 0)
+    has_content = bool(
+        choice_valid
+        and chunkjson["choices"][0].get("delta", {}).get("content") is not None
+    )
+    has_role = bool(
+        choice_valid and "role" in chunkjson["choices"][0].get("delta", {})
+    )
     return chunk_decoded, chunkjson, has_choices, choice_valid, has_content, has_role
 
 from functools import lru_cache

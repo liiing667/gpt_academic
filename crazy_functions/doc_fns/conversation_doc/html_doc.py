@@ -137,10 +137,15 @@ class HtmlFormatter:
 
     def format_chat_content(self) -> str:
         """格式化聊天内容"""
+        from shared_utils.advanced_markdown_format import extract_raw_answer
+
         chat_content = []
         for q, a in self.chatbot:
             question = str(q) if q is not None else ""
             answer = str(a) if a is not None else ""
+            # Save only the model answer, not presentation-only repairs.
+            question = extract_raw_answer(question)
+            answer = extract_raw_answer(answer)
             chat_content.append(f'''
             <div class="QaBox">
                 <div class="Question">{question}</div>

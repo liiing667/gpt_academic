@@ -5,6 +5,13 @@ import requests
 
 from loguru import logger
 from toolbox import get_conf, is_the_upload_folder, update_ui, update_ui_latest_msg
+from shared_utils.streaming import (
+    SSEParser,
+    StreamedText,
+    StreamingReply,
+    decode_openai_event,
+    decode_single_sse_chunk,
+)
 
 proxies, TIMEOUT_SECONDS, MAX_RETRY = get_conf(
     "proxies", "TIMEOUT_SECONDS", "MAX_RETRY"
@@ -32,48 +39,23 @@ def decode_chunk(chunk):
     """
     用于解读"content"和"finish_reason"的内容（如果支持思维链也会返回"reasoning_content"内容）
     """
-    chunk = chunk.decode()
+    decoded_chunk, event, interpreted = decode_single_sse_chunk(chunk)
     response = ""
     reasoning_content = ""
     finish_reason = "False"
 
-    # 考虑返回类型是 text/json 和 text/event-stream 两种
-    if chunk.startswith("data: "):
-        chunk = chunk[6:]
-    else:
-        chunk = chunk
-
-    try:
-        chunk = json.loads(chunk)
-    except:
-        response = ""
-        finish_reason = chunk
-
-    # 错误处理部分
-    if "error" in chunk:
+    if interpreted.kind == "error":
         response = "API_ERROR"
-        try:
-            chunk = json.loads(chunk)
-            finish_reason = chunk["error"]["code"]
-        except:
-            finish_reason = "API_ERROR"
-        return response, reasoning_content, finish_reason, str(chunk)
+        finish_reason = interpreted.error or "API_ERROR"
+    elif interpreted.kind == "done":
+        finish_reason = interpreted.finish_reason or "stop"
+    elif interpreted.kind == "chunk":
+        response = interpreted.content
+        reasoning_content = interpreted.reasoning_content
+        if interpreted.finish_reason is not None:
+            finish_reason = interpreted.finish_reason
 
-    try:
-        if chunk["choices"][0]["delta"]["content"] is not None:
-            response = chunk["choices"][0]["delta"]["content"]
-    except:
-        pass
-    try:
-        if chunk["choices"][0]["delta"]["reasoning_content"] is not None:
-            reasoning_content = chunk["choices"][0]["delta"]["reasoning_content"]
-    except:
-        pass
-    try:
-        finish_reason = chunk["choices"][0]["finish_reason"]
-    except:
-        pass
-    return response, reasoning_content, finish_reason, str(chunk)
+    return response, reasoning_content, finish_reason, decoded_chunk
 
 
 def generate_message(input, model, key, history, max_output_token, system_prompt, temperature):
@@ -210,61 +192,114 @@ def get_predict_function(
                 if MAX_RETRY != 0:
                     logger.error(f"请求超时，正在重试 ({retry}/{MAX_RETRY}) ……")
 
-        result = ""
-        finish_reason = ""
+        reply = StreamingReply()
+        parser = SSEParser()
         if reasoning:
             reasoning_buffer = ""
 
+        def absorb(events):
+            nonlocal reasoning_buffer
+            for event in events:
+                interpreted = decode_openai_event(event)
+                reply.apply(interpreted)
+                if interpreted.kind == "error":
+                    logger.error(interpreted.error or interpreted.raw_data)
+                    raise RuntimeError(
+                        f"API异常,请检测终端输出。可能的原因是:{interpreted.error}"
+                    )
+                if reasoning:
+                    reasoning_buffer += interpreted.reasoning_content
+                if interpreted.content:
+                    if not console_silence:
+                        print(interpreted.content, end="")
+                    if observe_window is not None:
+                        if len(observe_window) >= 1:
+                            observe_window[0] += interpreted.content
+                        if len(observe_window) >= 2:
+                            if (time.time() - observe_window[1]) > watch_dog_patience:
+                                raise RuntimeError("用户取消了程序。")
+
+        resume_count = 0
         stream_response = response.iter_lines()
         while True:
             try:
                 chunk = next(stream_response)
             except StopIteration:
-                if result == "":
-                    raise RuntimeError(f"获得空的回复，可能原因:{finish_reason}")
+                # EOF is not an SSE confirmation.  finish() keeps an event
+                # cut in half in parser.unconfirmed_event; the text already
+                # confirmed remains in reply.raw_text.
+                absorb(parser.finish())
+                if parser.unconfirmed_event is not None:
+                    reply.mark_interrupted(
+                        parser.unconfirmed_data, parser.unconfirmed_event
+                    )
+                elif reply.status == "streaming":
+                    reply.mark_interrupted()
                 break
-            except requests.exceptions.ConnectionError:
-                chunk = next(stream_response)  # 失败了，重试一次？再失败就没办法了。
-            response_text, reasoning_content, finish_reason, decoded_chunk = decode_chunk(chunk)
-            # 返回的数据流第一次为空，继续等待
-            if response_text == "" and (reasoning == False or reasoning_content == "") and finish_reason != "False":
-                continue
-            if response_text == "API_ERROR" and (
-                finish_reason != "False" or finish_reason != "stop"
-            ):
-                chunk = get_full_error(chunk, stream_response)
-                chunk_decoded = chunk.decode()
-                logger.error(chunk_decoded)
-                raise RuntimeError(
-                    f"API异常,请检测终端输出。可能的原因是:{finish_reason}"
-                )
-            if chunk:
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+                OSError,
+            ) as exc:
+                absorb(parser.finish())
+                reply.mark_interrupted(parser.unconfirmed_data, parser.unconfirmed_event)
+                logger.warning(f"流式连接中断，已保留当前片段: {exc}")
+                # Reconnect only when the server gave us a stable event id;
+                # otherwise a replay could duplicate text.
+                if reply.last_event_id is None or resume_count >= MAX_RETRY:
+                    break
+                resume_count += 1
+                retry_headers = dict(headers)
+                retry_headers.update(reply.resume_headers())
                 try:
-                    if finish_reason == "stop":
-                        if not console_silence:
-                            print(f"[response] {result}")
-                        break
-                    result += response_text
-                    if reasoning:
-                        reasoning_buffer += reasoning_content
-                    if observe_window is not None:
-                        # 观测窗，把已经获取的数据显示出去
-                        if len(observe_window) >= 1:
-                            observe_window[0] += response_text
-                        # 看门狗，如果超过期限没有喂狗，则终止
-                        if len(observe_window) >= 2:
-                            if (time.time() - observe_window[1]) > watch_dog_patience:
-                                raise RuntimeError("用户取消了程序。")
-                except Exception as e:
-                    chunk = get_full_error(chunk, stream_response)
-                    chunk_decoded = chunk.decode()
-                    error_msg = chunk_decoded
-                    logger.error(error_msg)
-                    raise RuntimeError("Json解析不合常规")
+                    response = requests.post(
+                        endpoint,
+                        headers=retry_headers,
+                        proxies=None if disable_proxy else proxies,
+                        json=payload,
+                        stream=True,
+                        timeout=TIMEOUT_SECONDS,
+                    )
+                except Exception:
+                    logger.exception("断流后恢复请求失败")
+                    break
+                parser = SSEParser()
+                parser.last_event_id = reply.last_event_id
+                stream_response = response.iter_lines()
+                reply.status = "streaming"
+                continue
+
+            # ``iter_lines`` already removed the line terminator.  Feeding the
+            # explicit newline preserves an empty line as the SSE dispatch
+            # delimiter (and also makes ``data:`` without a space work).
+            absorb(parser.feed_line(chunk))
+            if reply.status in {"complete", "error"}:
+                break
+
+        if reply.error and reply.status == "error":
+            raise RuntimeError(f"API异常,请检测终端输出。可能的原因是:{reply.error}")
+        if reply.finish_reason == "length":
+            raise ConnectionAbortedError(
+                "正常结束，但显示Token不足，导致输出不完整，请削减单次输入的文本量。"
+            )
+        if reply.finish_reason == "content_filter":
+            raise RuntimeError("由于提问含不合规内容被过滤。")
+        if reply.raw_text == "":
+            raise RuntimeError(f"获得空的回复，可能原因:{reply.finish_reason}")
+        if not console_silence and reply.status != "complete":
+            logger.warning(f"流式回复未确认结束，保留已收到的片段 (status={reply.status})")
         if reasoning:
             paragraphs = ''.join([f'<p style="margin: 1.25em 0;">{line}</p>' for line in reasoning_buffer.split('\n')])
-            return f'''<div class="reasoning_process" >{paragraphs}</div>\n\n''' + result
-        return result
+            return StreamedText(
+                f'''<div class="reasoning_process" >{paragraphs}</div>\n\n''' + (
+                    reply.raw_text if reply.status == "complete" else reply.provisional_text()
+                ),
+                reply.snapshot(),
+            )
+        return StreamedText(
+            reply.raw_text if reply.status == "complete" else reply.provisional_text(),
+            reply.snapshot(),
+        )
 
     def predict(
         inputs,
@@ -352,84 +387,159 @@ def get_predict_function(
                 if retry > MAX_RETRY:
                     raise TimeoutError
 
-        gpt_replying_buffer = ""
+        reply = StreamingReply()
+        parser = SSEParser()
         if reasoning:
             gpt_reasoning_buffer = ""
 
+        def sync_ui(status_text):
+            display_text = (
+                reply.provisional_text()
+                if reply.status == "interrupted"
+                else reply.raw_text
+            )
+            if reasoning:
+                paragraphs = ''.join([f'<p style="margin: 1.25em 0;">{line}</p>' for line in gpt_reasoning_buffer.split('\n')])
+                history[-1] = f'<div class="reasoning_process">{paragraphs}</div>\n\n---\n\n' + reply.raw_text
+            else:
+                # history contains only the model's original answer.  The
+                # closing fence is added later by format_io for the preview.
+                history[-1] = reply.raw_text
+            chatbot[-1] = (
+                history[-2],
+                (f'<div class="reasoning_process">{paragraphs}</div>\n\n---\n\n' + display_text)
+                if reasoning
+                else display_text,
+            )
+            chatbot.get_cookies()["stream_state"] = reply.snapshot()
+            return status_text
+
         stream_response = response.iter_lines()
         wait_counter = 0
+        resume_count = 0
         while True:
             try:
                 chunk = next(stream_response)
             except StopIteration:
-                if wait_counter != 0 and gpt_replying_buffer == "":
+                absorb_events = parser.finish()
+                if parser.unconfirmed_event is not None:
+                    reply.mark_interrupted(
+                        parser.unconfirmed_data, parser.unconfirmed_event
+                    )
+                elif reply.status == "streaming":
+                    reply.mark_interrupted()
+                for event in absorb_events:
+                    interpreted = decode_openai_event(event)
+                    reply.apply(interpreted)
+                    if reasoning:
+                        gpt_reasoning_buffer += interpreted.reasoning_content
+                if wait_counter != 0 and reply.raw_text == "":
                     yield from update_ui_latest_msg(lastmsg="模型调用失败 ...", chatbot=chatbot, history=history, msg="failed")
                 break
-            except requests.exceptions.ConnectionError:
-                chunk = next(stream_response)  # 失败了，重试一次？再失败就没办法了。
-            response_text, reasoning_content, finish_reason, decoded_chunk = decode_chunk(chunk)
-            if decoded_chunk == ': keep-alive':
-                wait_counter += 1
-                yield from update_ui_latest_msg(lastmsg="等待中 " + "".join(["."] * (wait_counter%10)), chatbot=chatbot, history=history, msg="waiting ...")
-                continue
-            # 返回的数据流第一次为空，继续等待
-            if response_text == "" and (reasoning == False or reasoning_content == "") and finish_reason != "False":
-                status_text = f"finish_reason: {finish_reason}"
-                yield from update_ui(
-                    chatbot=chatbot, history=history, msg=status_text
-                )
-                continue
-            if chunk:
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+                OSError,
+            ) as exc:
+                finished = parser.finish()
+                for event in finished:
+                    interpreted = decode_openai_event(event)
+                    reply.apply(interpreted)
+                reply.mark_interrupted(parser.unconfirmed_data, parser.unconfirmed_event)
+                logger.warning(f"流式连接中断，已保留当前片段: {exc}")
+                if reply.last_event_id is None or resume_count >= MAX_RETRY:
+                    break
+                resume_count += 1
+                retry_headers = dict(headers)
+                retry_headers.update(reply.resume_headers())
                 try:
-                    if response_text == "API_ERROR" and (
-                        finish_reason != "False" or finish_reason != "stop"
-                    ):
-                        chunk = get_full_error(chunk, stream_response)
-                        chunk_decoded = chunk.decode()
-                        chatbot[-1] = (
-                            chatbot[-1][0],
-                            f"[Local Message] {finish_reason}, 获得以下报错信息：\n"
-                            + chunk_decoded,
-                        )
-                        yield from update_ui(
-                            chatbot=chatbot,
-                            history=history,
-                            msg="API异常:" + chunk_decoded,
-                        )  # 刷新界面
-                        logger.error(chunk_decoded)
-                        return
-
-                    if finish_reason == "stop":
-                        logger.info(f"[response] {gpt_replying_buffer}")
-                        break
-                    status_text = f"finish_reason: {finish_reason}"
-                    if reasoning:
-                        gpt_replying_buffer += response_text
-                        gpt_reasoning_buffer += reasoning_content
-                        paragraphs = ''.join([f'<p style="margin: 1.25em 0;">{line}</p>' for line in gpt_reasoning_buffer.split('\n')])
-                        history[-1] = f'<div class="reasoning_process">{paragraphs}</div>\n\n---\n\n' + gpt_replying_buffer
-                    else:
-                        gpt_replying_buffer += response_text
-                        # 如果这里抛出异常，一般是文本过长，详情见get_full_error的输出
-                        history[-1] = gpt_replying_buffer
-                    chatbot[-1] = (history[-2], history[-1])
-                    yield from update_ui(
-                        chatbot=chatbot, history=history, msg=status_text
-                    )  # 刷新界面
-                except Exception as e:
-                    yield from update_ui(
-                        chatbot=chatbot, history=history, msg="Json解析不合常规"
-                    )  # 刷新界面
-                    chunk = get_full_error(chunk, stream_response)
-                    chunk_decoded = chunk.decode()
-                    chatbot[-1] = (
-                        chatbot[-1][0],
-                        "[Local Message] 解析错误,获得以下报错信息：\n" + chunk_decoded,
+                    response = requests.post(
+                        endpoint,
+                        headers=retry_headers,
+                        proxies=None if disable_proxy else proxies,
+                        json=payload,
+                        stream=True,
+                        timeout=TIMEOUT_SECONDS,
                     )
-                    yield from update_ui(
-                        chatbot=chatbot, history=history, msg="Json异常" + chunk_decoded
-                    )  # 刷新界面
-                    logger.error(chunk_decoded)
-                    return
+                except Exception:
+                    logger.exception("断流后恢复请求失败")
+                    break
+                parser = SSEParser()
+                parser.last_event_id = reply.last_event_id
+                stream_response = response.iter_lines()
+                reply.status = "streaming"
+                continue
+
+            events = parser.feed_line(chunk)
+            if not events:
+                continue
+            error_text = None
+            for event in events:
+                interpreted = decode_openai_event(event)
+                reply.apply(interpreted)
+                if interpreted.kind == "comment":
+                    wait_counter += 1
+                    continue
+                if reasoning:
+                    gpt_reasoning_buffer += interpreted.reasoning_content
+                if interpreted.kind == "error":
+                    error_text = interpreted.error or interpreted.raw_data
+
+            if error_text is not None:
+                chatbot[-1] = (
+                    chatbot[-1][0],
+                    f"[Local Message] {reply.finish_reason or 'API_ERROR'}, 获得以下报错信息：\n"
+                    + error_text,
+                )
+                yield from update_ui(
+                    chatbot=chatbot,
+                    history=history,
+                    msg="API异常:" + error_text,
+                )
+                logger.error(error_text)
+                return
+
+            status_text = (
+                f"finish_reason: {reply.finish_reason}"
+                if reply.finish_reason is not None
+                else f"finish_reason: {reply.finish_reason or 'null'}"
+            )
+            sync_ui(status_text)
+            yield from update_ui(
+                chatbot=chatbot, history=history, msg=status_text
+            )
+            if reply.status == "complete":
+                logger.info(f"[response] {reply.raw_text}")
+                break
+
+        if reply.error and reply.status == "error":
+            chatbot[-1] = (
+                chatbot[-1][0],
+                f"[Local Message] {reply.finish_reason or 'API_ERROR'}, 获得以下报错信息：\n"
+                + (reply.error or ""),
+            )
+            yield from update_ui(chatbot=chatbot, history=history, msg="API异常")
+            return
+        if reply.finish_reason == "length":
+            yield from update_ui(
+                chatbot=chatbot,
+                history=history,
+                msg="正常结束，但显示Token不足，导致输出不完整，请削减单次输入的文本量。",
+            )
+            return
+        if reply.finish_reason == "content_filter":
+            yield from update_ui(
+                chatbot=chatbot, history=history, msg="由于提问含不合规内容被过滤。"
+            )
+            return
+        if reply.status != "complete":
+            yield from update_ui(
+                chatbot=chatbot,
+                history=history,
+                msg="流式连接中断，已保留未确认片段",
+            )
+        else:
+            yield from update_ui(chatbot=chatbot, history=history, msg="完成")
+        return
 
     return predict_no_ui_long_connection, predict

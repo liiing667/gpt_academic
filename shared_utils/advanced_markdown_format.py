@@ -334,10 +334,48 @@ def decompress_string(s):
     decoded_string = base64.b64decode(s)
     return gzip.decompress(decoded_string).decode('utf-8')
 
+
+RAW_TEXT_NODE_RE = re.compile(
+    r'<div[^>]*class=["\'][^"\']*raw_text[^"\']*["\'][^>]*>(.*?)</div>',
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+
+def extract_raw_answer(text):
+    """Return the original model answer embedded in rendered HTML.
+
+    Gradio's postprocessor converts a chatbot answer to HTML and embeds the
+    untouched answer in a hidden ``raw_text`` node.  A few old archive paths
+    could accidentally save that HTML.  Whenever we are about to archive or
+    restore a message, prefer the embedded original so presentation-only
+    repairs (such as a temporary closing code fence) never become model text.
+    """
+
+    if not isinstance(text, str):
+        return text
+    match = RAW_TEXT_NODE_RE.search(text)
+    if match is None:
+        return text
+    encoded = html.unescape(match.group(1)).strip()
+    if not encoded:
+        return text
+    try:
+        return decompress_string(encoded)
+    except Exception:
+        logger.warning("无法从已渲染消息中恢复原始文本，将使用当前内容。")
+        return text
+
+
 @lru_cache(maxsize=128)  # 使用 lru缓存 加快转换速度
-def markdown_convertion(txt):
+def markdown_convertion(txt, raw_txt=None):
     """
     将Markdown格式的文本转换为HTML格式。如果包含数学公式，则先将公式转换为HTML格式。
+
+    Args:
+        txt: 用于渲染的文本。调用方可以在流式输出尚未结束时补上临时的代码闭合
+            标记，该标记只服务于预览。
+        raw_txt: 可复制/可持久化的模型原文。默认与 txt 相同；流式预览时应当
+            传入未经闭合修补的原文。
     """
     pre = '<div class="markdown-body">'
     suf = "</div>"
@@ -345,8 +383,12 @@ def markdown_convertion(txt):
         # print('警告，输入了已经经过转化的字符串，二次转化可能出问题')
         return txt  # 已经被转化过，不需要再次转化
 
-    # 在文本中插入一个base64编码的原始文本，以便在复制时能够获得原始文本
-    raw_text_encoded = compress_string(txt)
+    # 在文本中插入一个base64编码的原始文本，以便在复制时能够获得原始文本。
+    # 注意：raw_txt 是模型真实输出，不能包含 close_up_code_segment_during_stream
+    # 为预览临时添加的闭合标记。
+    if raw_txt is None:
+        raw_txt = txt
+    raw_text_encoded = compress_string(raw_txt)
     raw_text_node = f'<div class="raw_text" style="display:none">{raw_text_encoded}</div><div class="message_tail" style="display:none"></div>'
     suf = raw_text_node + "</div>"
 
@@ -527,14 +569,19 @@ def format_io(self, y):
     i_ask, gpt_reply = y[-1]
     i_ask = apply_gpt_academic_string_mask(i_ask, mode="show_render")
     gpt_reply = apply_gpt_academic_string_mask(gpt_reply, mode="show_render")
-    # 当代码输出半截的时候，试着补上后个```
+    # 当代码输出半截的时候，只为富文本预览补上后个```。原始回答必须保持
+    # 原样：复制按钮、history、对话存档都使用 gpt_reply_raw。
+    gpt_reply_raw = gpt_reply
+    gpt_reply_render = gpt_reply
     if gpt_reply is not None:
-        gpt_reply = close_up_code_segment_during_stream(gpt_reply)
+        gpt_reply_render = close_up_code_segment_during_stream(gpt_reply)
     # 处理提问与输出
     y[-1] = (
         # 输入部分
         None if i_ask is None else simple_markdown_convertion(i_ask),
         # 输出部分
-        None if gpt_reply is None else markdown_convertion(gpt_reply),
+        None
+        if gpt_reply is None
+        else markdown_convertion(gpt_reply_render, raw_txt=gpt_reply_raw),
     )
     return y

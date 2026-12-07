@@ -16,6 +16,7 @@ import traceback
 import requests
 import random
 from loguru import logger
+from shared_utils.streaming import decode_single_sse_chunk
 
 # config_private.py放自己的秘密如API和代理网址
 # 读取时首先看是否存在私密的config_private配置文件（不受git管控），如果有，则覆盖原config文件
@@ -92,21 +93,31 @@ def remove_image_if_contain_base64(inputs):
 
 def decode_chunk(chunk):
     # 提前读取一些信息 （用于判断异常）
-    chunk_decoded = chunk.decode()
+    chunk_decoded, event, interpreted = decode_single_sse_chunk(chunk)
     chunkjson = None
-    has_choices = False
-    choice_valid = False
-    has_content = False
-    has_role = False
-    try:
-        chunkjson = json.loads(chunk_decoded[6:])
-        has_choices = 'choices' in chunkjson
-        if has_choices: choice_valid = (len(chunkjson['choices']) > 0)
-        if has_choices and choice_valid: has_content = ("content" in chunkjson['choices'][0]["delta"])
-        if has_content: has_content = (chunkjson['choices'][0]["delta"]["content"] is not None)
-        if has_choices and choice_valid: has_role = "role" in chunkjson['choices'][0]["delta"]
-    except:
-        pass
+    if interpreted.kind == "error":
+        chunkjson = {"error": {"message": interpreted.error or interpreted.raw_data}}
+    elif interpreted.kind in {"chunk", "done"}:
+        delta = {}
+        if interpreted.content:
+            delta["content"] = interpreted.content
+        if interpreted.reasoning_content:
+            delta["reasoning_content"] = interpreted.reasoning_content
+        chunkjson = {
+            "choices": [
+                {"delta": delta, "finish_reason": interpreted.finish_reason}
+            ],
+            "_stream_event": interpreted.kind,
+        }
+    has_choices = bool(chunkjson and "choices" in chunkjson)
+    choice_valid = bool(has_choices and len(chunkjson["choices"]) > 0)
+    has_content = bool(
+        choice_valid
+        and chunkjson["choices"][0].get("delta", {}).get("content") is not None
+    )
+    has_role = bool(
+        choice_valid and "role" in chunkjson["choices"][0].get("delta", {})
+    )
     return chunk_decoded, chunkjson, has_choices, choice_valid, has_content, has_role
 
 from functools import lru_cache

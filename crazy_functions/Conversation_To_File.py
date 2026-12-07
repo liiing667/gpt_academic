@@ -12,6 +12,7 @@ def write_chat_to_file_legacy(chatbot, history=None, file_name=None):
     import os
     import time
     from themes.theme import advanced_css
+    from shared_utils.advanced_markdown_format import extract_raw_answer
 
     if (file_name is not None) and (file_name != "") and (not file_name.endswith('.html')): file_name += '.html'
     else: file_name = None
@@ -61,6 +62,10 @@ def write_chat_to_file_legacy(chatbot, history=None, file_name=None):
             if answer is None: answer = ""
             try: answer = str(answer)
             except: answer = ""
+            # 如果 chatbot 中保存的是 Gradio 渲染后的 HTML，则取回其中的
+            # raw_text。绝不能把流式预览的代码闭合修补写进对话存档。
+            question = extract_raw_answer(question)
+            answer = extract_raw_answer(answer)
             CHAT_PREVIEW_BUF += qa_from.format(QUESTION=question, ANSWER=answer)
 
         HISTORY_PREVIEW_BUF = ""
@@ -238,8 +243,13 @@ def read_file_to_chat(chatbot, history, file_name):
     qa_box_list = []
     qa_boxes = soup.find_all("div", class_="QaBox")
     for box in qa_boxes:
-        question = box.find("div", class_="Question").get_text(strip=False)
-        answer = box.find("div", class_="Answer").get_text(strip=False)
+        question_node = box.find("div", class_="Question")
+        answer_node = box.find("div", class_="Answer")
+        question = question_node.get_text(strip=False) if question_node is not None else ""
+        answer = answer_node.get_text(strip=False) if answer_node is not None else ""
+        if answer_node is not None and answer_node.find("div", class_="raw_text") is not None:
+            from shared_utils.advanced_markdown_format import extract_raw_answer
+            answer = extract_raw_answer(str(answer_node))
         qa_box_list.append({"Question": question, "Answer": answer})
         chatbot.append([question, answer])
     # 提取historyBox信息

@@ -47,8 +47,11 @@ def decode_chunk(chunk):
     is_last_chunk = False
     need_to_pass = False
     if chunk_decoded.startswith('data:'):
+        payload = chunk_decoded[5:]
+        if payload.startswith(' '):
+            payload = payload[1:]
         try:
-            chunkjson = json.loads(chunk_decoded[6:])
+            chunkjson = json.loads(payload)
         except:
             need_to_pass = True
             pass

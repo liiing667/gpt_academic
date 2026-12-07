@@ -17,6 +17,13 @@ import requests
 import random
 
 from loguru import logger
+from shared_utils.streaming import (
+    SSEParser,
+    StreamedText,
+    StreamingReply,
+    decode_openai_event,
+    decode_single_sse_chunk,
+)
 
 # config_private.py放自己的秘密如API和代理网址
 # 读取时首先看是否存在私密的config_private配置文件（不受git管控），如果有，则覆盖原config文件
@@ -98,21 +105,36 @@ def remove_image_if_contain_base64(inputs):
 
 def decode_chunk(chunk):
     # 提前读取一些信息 （用于判断异常）
-    chunk_decoded = chunk.decode()
+    chunk_decoded, event, interpreted = decode_single_sse_chunk(chunk)
     chunkjson = None
-    has_choices = False
-    choice_valid = False
-    has_content = False
-    has_role = False
-    try:
-        chunkjson = json.loads(chunk_decoded[6:])
-        has_choices = 'choices' in chunkjson
-        if has_choices: choice_valid = (len(chunkjson['choices']) > 0)
-        if has_choices and choice_valid: has_content = ("content" in chunkjson['choices'][0]["delta"])
-        if has_content: has_content = (chunkjson['choices'][0]["delta"]["content"] is not None)
-        if has_choices and choice_valid: has_role = "role" in chunkjson['choices'][0]["delta"]
-    except:
-        pass
+    if interpreted.kind == "error":
+        chunkjson = {
+            "error": {"message": interpreted.error or interpreted.raw_data},
+            "_stream_event": "error",
+        }
+    elif interpreted.kind in {"chunk", "done"}:
+        delta = {}
+        if interpreted.content:
+            delta["content"] = interpreted.content
+        if interpreted.reasoning_content:
+            delta["reasoning_content"] = interpreted.reasoning_content
+        choice = {
+            "delta": delta,
+            "finish_reason": interpreted.finish_reason,
+        }
+        chunkjson = {"choices": [choice]}
+        if interpreted.kind == "done":
+            chunkjson["_stream_event"] = "done"
+
+    has_choices = bool(chunkjson and "choices" in chunkjson)
+    choice_valid = bool(has_choices and len(chunkjson["choices"]) > 0)
+    has_content = bool(
+        choice_valid
+        and chunkjson["choices"][0].get("delta", {}).get("content") is not None
+    )
+    has_role = bool(
+        choice_valid and "role" in chunkjson["choices"][0].get("delta", {})
+    )
     return chunk_decoded, chunkjson, has_choices, choice_valid, has_content, has_role
 
 from functools import lru_cache
@@ -166,61 +188,91 @@ def predict_no_ui_long_connection(inputs:str, llm_kwargs:dict, history:list=[], 
         gpt_replying_buffer = chunkjson['choices'][0]["message"]["content"]
         return gpt_replying_buffer
 
+    reply = StreamingReply()
+    parser = SSEParser()
     stream_response = response.iter_lines()
-    result = ''
-    json_data = None
+    resume_count = 0
+
+    def absorb(events):
+        for event in events:
+            interpreted = decode_openai_event(event)
+            reply.apply(interpreted)
+            if interpreted.kind == "error":
+                logger.error(interpreted.error or interpreted.raw_data)
+                raise RuntimeError(
+                    f"API异常,请检测终端输出。可能的原因是:{interpreted.error}"
+                )
+            if interpreted.content:
+                if not console_silence:
+                    print(interpreted.content, end='')
+                if observe_window is not None:
+                    if len(observe_window) >= 1:
+                        observe_window[0] += interpreted.content
+                    if len(observe_window) >= 2:
+                        if (time.time() - observe_window[1]) > watch_dog_patience:
+                            raise RuntimeError("用户取消了程序。")
+
     while True:
-        try: chunk = next(stream_response)
+        try:
+            chunk = next(stream_response)
         except StopIteration:
+            absorb(parser.finish())
+            if parser.unconfirmed_event is not None:
+                reply.mark_interrupted(
+                    parser.unconfirmed_data, parser.unconfirmed_event
+                )
+            elif reply.status == "streaming":
+                reply.mark_interrupted()
             break
-        except requests.exceptions.ConnectionError:
-            chunk = next(stream_response) # 失败了，重试一次？再失败就没办法了。
-        chunk_decoded, chunkjson, has_choices, choice_valid, has_content, has_role = decode_chunk(chunk)
-        if len(chunk_decoded)==0: continue
-        if not chunk_decoded.startswith('data:'):
-            error_msg = get_full_error(chunk, stream_response).decode()
-            if "reduce the length" in error_msg:
-                raise ConnectionAbortedError("OpenAI拒绝了请求:" + error_msg)
-            elif """type":"upstream_error","param":"307""" in error_msg:
-                raise ConnectionAbortedError("正常结束，但显示Token不足，导致输出不完整，请削减单次输入的文本量。")
-            else:
-                raise RuntimeError("OpenAI拒绝了请求：" + error_msg)
-        if ('data: [DONE]' in chunk_decoded): break # api2d & one-api 正常完成
-        # 提前读取一些信息 （用于判断异常）
-        if has_choices and not choice_valid:
-            # 一些垃圾第三方接口的出现这样的错误
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            OSError,
+        ) as exc:
+            absorb(parser.finish())
+            reply.mark_interrupted(parser.unconfirmed_data, parser.unconfirmed_event)
+            logger.warning(f"流式连接中断，已保留当前片段: {exc}")
+            if reply.last_event_id is None or resume_count >= MAX_RETRY:
+                break
+            resume_count += 1
+            retry_headers = dict(headers)
+            retry_headers.update(reply.resume_headers())
+            try:
+                response = requests.post(
+                    endpoint,
+                    headers=retry_headers,
+                    proxies=proxies,
+                    json=payload,
+                    stream=True,
+                    timeout=TIMEOUT_SECONDS,
+                )
+            except Exception:
+                logger.exception("断流后恢复请求失败")
+                break
+            parser = SSEParser()
+            parser.last_event_id = reply.last_event_id
+            stream_response = response.iter_lines()
+            reply.status = "streaming"
             continue
-        json_data = chunkjson['choices'][0]
-        delta = json_data["delta"]
 
-        if len(delta) == 0:
-            is_termination_certain = False
-            if (has_choices) and (chunkjson['choices'][0].get('finish_reason', 'null') == 'stop'): is_termination_certain = True
-            if is_termination_certain: break
-            else: continue # 对于不符合规范的狗屎接口，这里需要继续
+        absorb(parser.feed_line(chunk))
+        if reply.status in {"complete", "error"}:
+            break
 
-        if (not has_content) and has_role: continue
-        if (not has_content) and (not has_role): continue # raise RuntimeError("发现不标准的第三方接口："+delta)
-        if has_content: # has_role = True/False
-            result += delta["content"]
-            if not console_silence: print(delta["content"], end='')
-            if observe_window is not None:
-                # 观测窗，把已经获取的数据显示出去
-                if len(observe_window) >= 1:
-                    observe_window[0] += delta["content"]
-                # 看门狗，如果超过期限没有喂狗，则终止
-                if len(observe_window) >= 2:
-                    if (time.time()-observe_window[1]) > watch_dog_patience:
-                        raise RuntimeError("用户取消了程序。")
-        else: raise RuntimeError("意外Json结构："+delta)
-
-    finish_reason = json_data.get('finish_reason', None) if json_data else None
-    if finish_reason == 'content_filter':
+    if reply.error and reply.status == "error":
+        raise RuntimeError(f"API异常,请检测终端输出。可能的原因是:{reply.error}")
+    if reply.finish_reason == "content_filter":
         raise RuntimeError("由于提问含不合规内容被过滤。")
-    if finish_reason == 'length':
+    if reply.finish_reason == "length":
         raise ConnectionAbortedError("正常结束，但显示Token不足，导致输出不完整，请削减单次输入的文本量。")
-
-    return result
+    if reply.raw_text == "":
+        raise RuntimeError(f"获得空的回复，可能原因:{reply.finish_reason}")
+    if not console_silence and reply.status != "complete":
+        logger.warning(f"流式回复未确认结束，保留已收到的片段 (status={reply.status})")
+    return StreamedText(
+        reply.raw_text if reply.status == "complete" else reply.provisional_text(),
+        reply.snapshot(),
+    )
 
 
 def predict(inputs:str, llm_kwargs:dict, plugin_kwargs:dict, chatbot:ChatBotWithCookies,
@@ -316,94 +368,122 @@ def predict(inputs:str, llm_kwargs:dict, plugin_kwargs:dict, chatbot:ChatBotWith
         return
 
     if stream:
-        reach_termination = False   # 处理一些 new-api 的奇葩异常
-        gpt_replying_buffer = ""
-        is_head_of_the_stream = True
-        stream_response =  response.iter_lines()
+        reply = StreamingReply()
+        parser = SSEParser()
+        stream_response = response.iter_lines()
+        resume_count = 0
+
+        def sync_ui():
+            # history/chatbot keep the original answer; display repairs are
+            # applied by format_io only.
+            history[-1] = reply.raw_text
+            display_text = (
+                reply.provisional_text()
+                if reply.status == "interrupted"
+                else reply.raw_text
+            )
+            chatbot[-1] = (history[-2], display_text)
+            chatbot.get_cookies()["stream_state"] = reply.snapshot()
+
+        def absorb(events):
+            error_text = None
+            for event in events:
+                interpreted = decode_openai_event(event)
+                reply.apply(interpreted)
+                if interpreted.kind == "error":
+                    error_text = interpreted.error or interpreted.raw_data
+            return error_text
+
         while True:
             try:
                 chunk = next(stream_response)
             except StopIteration:
-                # 非OpenAI官方接口的出现这样的报错，OpenAI和API2D不会走这里
-                chunk_decoded = chunk.decode()
-                error_msg = chunk_decoded
-                # 首先排除一个one-api没有done数据包的第三方Bug情形
-                if len(gpt_replying_buffer.strip()) > 0 and len(error_msg) == 0:
-                    yield from update_ui(chatbot=chatbot, history=history, msg="检测到有缺陷的接口，建议选择更稳定的接口。")
-                    if not reach_termination:
-                        reach_termination = True
-                        log_chat(llm_model=llm_kwargs["llm_model"], input_str=inputs, output_str=gpt_replying_buffer)
+                error_text = absorb(parser.finish())
+                if parser.unconfirmed_event is not None:
+                    reply.mark_interrupted(
+                        parser.unconfirmed_data, parser.unconfirmed_event
+                    )
+                elif reply.status == "streaming":
+                    reply.mark_interrupted()
+                sync_ui()
+                if error_text is not None:
+                    chatbot[-1] = (chatbot[-1][0], f"[Local Message] 异常: {error_text}")
+                    yield from update_ui(chatbot=chatbot, history=history, msg="API异常")
+                    return
+                break
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+                OSError,
+            ) as exc:
+                error_text = absorb(parser.finish())
+                reply.mark_interrupted(parser.unconfirmed_data, parser.unconfirmed_event)
+                sync_ui()
+                logger.warning(f"流式连接中断，已保留当前片段: {exc}")
+                if reply.last_event_id is None or resume_count >= MAX_RETRY:
                     break
-                # 其他情况，直接返回报错
-                chatbot, history = handle_error(inputs, llm_kwargs, chatbot, history, chunk_decoded, error_msg)
-                yield from update_ui(chatbot=chatbot, history=history, msg="接口返回了错误:" + chunk.decode()) # 刷新界面
+                resume_count += 1
+                retry_headers = dict(headers)
+                retry_headers.update(reply.resume_headers())
+                try:
+                    response = requests.post(
+                        endpoint,
+                        headers=retry_headers,
+                        proxies=proxies,
+                        json=payload,
+                        stream=True,
+                        timeout=TIMEOUT_SECONDS,
+                    )
+                except Exception:
+                    logger.exception("断流后恢复请求失败")
+                    break
+                parser = SSEParser()
+                parser.last_event_id = reply.last_event_id
+                stream_response = response.iter_lines()
+                reply.status = "streaming"
+                continue
+
+            error_text = absorb(parser.feed_line(chunk))
+            if error_text is not None:
+                sync_ui()
+                chatbot[-1] = (chatbot[-1][0], f"[Local Message] 异常: {error_text}")
+                yield from update_ui(chatbot=chatbot, history=history, msg="API异常")
                 return
 
-            # 提前读取一些信息 （用于判断异常）
-            chunk_decoded, chunkjson, has_choices, choice_valid, has_content, has_role = decode_chunk(chunk)
+            sync_ui()
+            status_text = (
+                f"finish_reason: {reply.finish_reason}"
+                if reply.finish_reason is not None
+                else "finish_reason: null"
+            )
+            if time.time() - previous_ui_reflesh_time > ui_reflesh_min_interval:
+                yield from update_ui(chatbot=chatbot, history=history, msg=status_text)
+                previous_ui_reflesh_time = time.time()
+            if reply.status == "complete":
+                break
 
-            if is_head_of_the_stream and (r'"object":"error"' not in chunk_decoded) and (r"content" not in chunk_decoded):
-                # 数据流的第一帧不携带content
-                is_head_of_the_stream = False; continue
-
-            if "error" in chunk_decoded: logger.error(f"接口返回了未知错误: {chunk_decoded}")
-
-            if chunk:
-                try:
-                    if has_choices and not choice_valid:
-                        # 一些垃圾第三方接口的出现这样的错误
-                        continue
-                    if ('data: [DONE]' not in chunk_decoded) and len(chunk_decoded) > 0 and (chunkjson is None):
-                        # 传递进来一些奇怪的东西
-                        raise ValueError(f'无法读取以下数据，请检查配置。\n\n{chunk_decoded}')
-                    # 前者是API2D & One-API的结束条件，后者是OPENAI的结束条件
-                    one_api_terminate = ('data: [DONE]' in chunk_decoded)
-                    openai_terminate = (has_choices) and (len(chunkjson['choices'][0]["delta"]) == 0)
-                    if one_api_terminate or openai_terminate:
-                        is_termination_certain = False
-                        if one_api_terminate: is_termination_certain = True # 抓取符合规范的结束条件
-                        elif (has_choices) and (chunkjson['choices'][0].get('finish_reason', 'null') == 'stop'): is_termination_certain = True # 抓取符合规范的结束条件
-                        if is_termination_certain:
-                            reach_termination = True
-                            log_chat(llm_model=llm_kwargs["llm_model"], input_str=inputs, output_str=gpt_replying_buffer)
-                            break # 对于符合规范的接口，这里可以break
-                        else:
-                            continue # 对于不符合规范的接口，这里需要继续
-                    # 到这里，我们已经可以假定必须包含choice了
-                    try:
-                        status_text = f"finish_reason: {chunkjson['choices'][0].get('finish_reason', 'null')}"
-                    except:
-                        logger.error(f"一些第三方接口出现这样的错误，兼容一下吧: {chunk_decoded}")
-                    # 处理数据流的主体
-                    if has_content:
-                        # 正常情况
-                        gpt_replying_buffer = gpt_replying_buffer + chunkjson['choices'][0]["delta"]["content"]
-                    elif has_role:
-                        # 一些第三方接口的出现这样的错误，兼容一下吧
-                        continue
-                    else:
-                        # 至此已经超出了正常接口应该进入的范围，一些第三方接口会出现这样的错误
-                        if chunkjson['choices'][0]["delta"].get("content", None) is None:
-                            logger.error(f"一些第三方接口出现这样的错误，兼容一下吧: {chunk_decoded}")
-                            continue
-                        gpt_replying_buffer = gpt_replying_buffer + chunkjson['choices'][0]["delta"]["content"]
-
-                    history[-1] = gpt_replying_buffer
-                    chatbot[-1] = (history[-2], history[-1])
-                    if time.time() - previous_ui_reflesh_time > ui_reflesh_min_interval:
-                        yield from update_ui(chatbot=chatbot, history=history, msg=status_text) # 刷新界面
-                        previous_ui_reflesh_time = time.time()
-                except Exception as e:
-                    yield from update_ui(chatbot=chatbot, history=history, msg="Json解析不合常规") # 刷新界面
-                    chunk = get_full_error(chunk, stream_response)
-                    chunk_decoded = chunk.decode()
-                    error_msg = chunk_decoded
-                    chatbot, history = handle_error(inputs, llm_kwargs, chatbot, history, chunk_decoded, error_msg)
-                    logger.error(error_msg)
-                    yield from update_ui(chatbot=chatbot, history=history, msg="Json解析异常" + error_msg) # 刷新界面
-                    return
-        yield from update_ui(chatbot=chatbot, history=history, msg="完成") # 刷新界面
-        return  # return from stream-branch
+        if reply.finish_reason == "length":
+            yield from update_ui(
+                chatbot=chatbot,
+                history=history,
+                msg="正常结束，但显示Token不足，导致输出不完整，请削减单次输入的文本量。",
+            )
+            return
+        if reply.finish_reason == "content_filter":
+            yield from update_ui(
+                chatbot=chatbot, history=history, msg="由于提问含不合规内容被过滤。"
+            )
+            return
+        if reply.status == "complete":
+            log_chat(llm_model=llm_kwargs["llm_model"], input_str=inputs, output_str=reply.raw_text)
+            yield from update_ui(chatbot=chatbot, history=history, msg="完成")
+        else:
+            yield from update_ui(
+                chatbot=chatbot,
+                history=history,
+                msg="流式连接中断，已保留未确认片段",
+            )
+        return
 
 def handle_o1_model_special(response, inputs, llm_kwargs, chatbot, history):
     try:
