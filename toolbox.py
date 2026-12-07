@@ -89,6 +89,42 @@ class ChatBotWithCookies(list):
         return self._cookies.get("user_name", default_user_name)
 
 
+# ---------------------------------------------------------------------------
+# 当前执行线程的用户上下文
+# ---------------------------------------------------------------------------
+# 分析插件（如 get_files_from_everything）的历史签名不带用户参数，
+# 用线程局部变量在插件执行期间携带当前登录用户，使其能与下载入口
+# 使用完全相同的材料身份边界，而不是退化为默认用户或路径前缀判断。
+import threading as _threading
+_MATERIAL_USER_CTX = _threading.local()
+
+
+class material_user_context:
+    """上下文管理器：在插件/任务执行期间设置当前材料用户。"""
+
+    def __init__(self, user_name: str):
+        self.user_name = user_name or default_user_name
+        self._previous = None
+
+    def __enter__(self):
+        self._previous = getattr(_MATERIAL_USER_CTX, "user_name", None)
+        _MATERIAL_USER_CTX.user_name = self.user_name
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._previous is None:
+            if hasattr(_MATERIAL_USER_CTX, "user_name"):
+                del _MATERIAL_USER_CTX.user_name
+        else:
+            _MATERIAL_USER_CTX.user_name = self._previous
+        return False
+
+
+def get_current_material_user():
+    """获取当前线程的材料用户；未设置时退化为默认用户。"""
+    return getattr(_MATERIAL_USER_CTX, "user_name", None) or default_user_name
+
+
 
 def ArgsGeneralWrapper(f):
     """
@@ -136,17 +172,21 @@ def ArgsGeneralWrapper(f):
         if cookies.get('lock_plugin', None) is None:
             # 正常状态
             if len(args) == 0:  # 插件通道
-                yield from f(txt_passon, llm_kwargs, plugin_kwargs, chatbot_with_cookie, history, system_prompt, request)
+                # 设置当前材料用户：分析插件取文件与下载入口按同一身份边界授权
+                with material_user_context(user_name):
+                    yield from f(txt_passon, llm_kwargs, plugin_kwargs, chatbot_with_cookie, history, system_prompt, request)
             else:               # 对话通道，或者基础功能通道
                 # 基础对话通道，或者基础功能通道
                 if get_conf('AUTO_CONTEXT_CLIP_ENABLE'):
                     txt_passon, history = auto_context_clip(txt_passon, history)
-                yield from f(txt_passon, llm_kwargs, plugin_kwargs, chatbot_with_cookie, history, system_prompt, *args)
+                with material_user_context(user_name):
+                    yield from f(txt_passon, llm_kwargs, plugin_kwargs, chatbot_with_cookie, history, system_prompt, *args)
         else:
             # 处理少数情况下的特殊插件的锁定状态
             module, fn_name = cookies['lock_plugin'].split('->')
             f_hot_reload = getattr(importlib.import_module(module, fn_name), fn_name)
-            yield from f_hot_reload(txt_passon, llm_kwargs, plugin_kwargs, chatbot_with_cookie, history, system_prompt, request)
+            with material_user_context(user_name):
+                yield from f_hot_reload(txt_passon, llm_kwargs, plugin_kwargs, chatbot_with_cookie, history, system_prompt, request)
             # 判断一下用户是否错误地通过对话通道进入，如果是，则进行提醒
             final_cookies = chatbot_with_cookie.get_cookies()
             # len(args) != 0 代表“提交”键对话通道，或者基础功能通道
@@ -416,6 +456,79 @@ def file_already_in_downloadzone(file:str, user_path:str):
         return False
 
 
+# ---------------------------------------------------------------------------
+# 材料身份化访问（分析插件与下载入口共用同一套边界）
+# ---------------------------------------------------------------------------
+
+_MATERIAL_STORE = None
+_MATERIAL_INTAKE = None
+
+
+def get_material_store():
+    """返回进程级材料身份存储（按 PATH_PRIVATE_UPLOAD/materials 落盘）。"""
+    global _MATERIAL_STORE
+    if _MATERIAL_STORE is None:
+        from shared_utils.material_store import MaterialStore
+        PATH_PRIVATE_UPLOAD = get_conf("PATH_PRIVATE_UPLOAD")
+        _MATERIAL_STORE = MaterialStore(pj(PATH_PRIVATE_UPLOAD, "materials"))
+    return _MATERIAL_STORE
+
+
+def get_material_intake():
+    """返回进程级材料接收/发布流程管理器。"""
+    global _MATERIAL_INTAKE
+    if _MATERIAL_INTAKE is None:
+        from shared_utils.material_intake import MaterialIntake
+        PATH_PRIVATE_UPLOAD = get_conf("PATH_PRIVATE_UPLOAD")
+        MATERIAL_MAX_BYTES, MATERIAL_MAX_MEMBERS = get_conf(
+            "MATERIAL_MAX_BYTES", "MATERIAL_MAX_MEMBERS"
+        )
+        _MATERIAL_INTAKE = MaterialIntake(
+            store=get_material_store(),
+            stage_root=pj(PATH_PRIVATE_UPLOAD, "staging"),
+            capacity_limit_bytes=MATERIAL_MAX_BYTES,
+            member_limit=MATERIAL_MAX_MEMBERS,
+        )
+    return _MATERIAL_INTAKE
+
+
+def get_material_id_of_path(user_name: str, file_path: str):
+    """
+    在该用户的材料清单中，按真实路径反查 material_id。
+    查不到（未登记材料 / 他人文件 / 链接逃逸）返回 None。
+    """
+    store = get_material_store()
+    try:
+        real_path = os.path.realpath(file_path)
+        for entry in store.list_materials(user_name):
+            if os.path.realpath(entry["physical_path"]) == real_path:
+                return entry["material_id"]
+    except Exception:
+        return None
+    return None
+
+
+def resolve_material_path(user_name: str, file_or_material_id: str):
+    """
+    分析插件与下载入口统一使用的取文件入口。
+
+    入参既可以是 material_id，也可以是旧代码里的文件路径；无论哪种形式，
+    都以「材料归属 + 真实文件来源」做授权，而不是路径字符串前缀：
+      - material_id：走完整身份校验链（owner、realpath 边界、无链接、校验和）；
+      - 文件路径：解析 realpath、拒绝符号链接，并在本用户清单中反查身份，
+        用户目录里指向他人文件的链接、旧地址、导出副本都会被拒绝。
+    返回可安全读取的真实实体路径，失败抛 MaterialAccessDenied 等异常。
+    """
+    from shared_utils.material_store import MaterialNotFound
+    store = get_material_store()
+    # 优先按身份处理
+    try:
+        return store.resolve_material(user_name, file_or_material_id)
+    except MaterialNotFound:
+        # 不是身份 id，则按路径做身份反查（同样拒绝链接/越界/未登记文件）
+        return store.resolve_path_for_user(user_name, file_or_material_id)
+
+
 def promote_file_to_downloadzone(file:str, rename_file:str=None, chatbot:ChatBotWithCookies=None):
     # 将文件复制一份到下载区
     import shutil
@@ -426,6 +539,17 @@ def promote_file_to_downloadzone(file:str, rename_file:str=None, chatbot:ChatBot
         user_name = default_user_name
     if not os.path.exists(file):
         raise FileNotFoundError(f"文件{file}不存在")
+    # 下载授权不能只看路径前缀：先按材料身份/真实来源校验，
+    # 用户目录里指向他人文件的链接、旧地址、导出副本都会在此被拒绝。
+    try:
+        file = resolve_material_path(user_name, file)
+    except Exception as e:
+        from shared_utils.material_store import MaterialAccessDenied, MaterialNotFound
+        if isinstance(e, (MaterialAccessDenied, MaterialNotFound)):
+            raise PermissionError(
+                f"下载被拒绝：该文件不是用户 {user_name} 的授权材料（{e}）"
+            )
+        raise
     user_path = get_log_folder(user_name, plugin_name=None)
     if file_already_in_downloadzone(file, user_path):
         new_path = file
@@ -513,12 +637,19 @@ def on_file_uploaded(
     txt:str, txt2:str, checkboxes:List[str], cookies:dict
 ):
     """
-    当文件被上传时的回调函数
+    当文件被上传时的回调函数。
+
+    采用可审阅的材料接收/发布流程：
+      1. 原始上传文件先进入隔离暂存区（失败保留原材料，可重试）；
+      2. 展开前列出归一化重名冲突、容量与真实文件来源（预览）；
+      3. 无冲突且容量达标才发布为身份化材料，分析插件与下载入口
+         按同一 material_id 取文件，链接/旧地址/导出副本无法绕过边界。
+    若存在冲突，界面给出预览并保留暂存区，等待 resolve_conflict 修正后重试发布。
     """
     if len(files) == 0:
         return chatbot, txt
 
-    # 创建工作路径
+    # 创建工作路径（保留旧目录用于向后兼容展示与定时清理）
     user_name = default_user_name if not request.username else request.username
     time_tag = gen_time_str()
     target_path_base = get_upload_folder(user_name, tag=time_tag)
@@ -528,35 +659,56 @@ def on_file_uploaded(
     outdate_time_seconds = 3600  # 一小时
     del_outdated_uploads(outdate_time_seconds, get_upload_folder(user_name))
 
-    # 逐个文件转移到目标路径
-    upload_msg = ""
-    for file in files:
-        file_origin_name = os.path.basename(file.orig_name)
-        this_file_path = pj(target_path_base, file_origin_name)
-        shutil.move(file.name, this_file_path)
-        upload_msg += extract_archive(
-            file_path=this_file_path, dest_dir=this_file_path + ".extract"
+    # === 可审阅接收流程：暂存 -> 预览（冲突/容量/来源）-> 发布 ===
+    from shared_utils.material_intake import IntakeConflict, CapacityExceeded
+    intake = get_material_intake()
+    # gradio 临时文件先复制进暂存区（保留原始材料），不直接 move 共享临时目录
+    raw_sources = [f.name for f in files]
+    try:
+        preview = intake.create_intake(user_name, raw_sources, move_raw=False)
+    except Exception as e:
+        logger.error(f"材料接收失败（原材料已保留）: {e}")
+        chatbot.append(
+            [
+                "我上传了文件，请查收",
+                f"[Local Message] ⛔ 材料接收失败：{e}\n\n原始材料已完整保留，"
+                f"修正问题后可以重新上传/重试。",
+            ]
+        )
+        return chatbot, txt, txt2, cookies
+
+    published_entries = []
+    publish_note = ""
+    if preview.ok:
+        published_entries = intake.commit_intake(preview.intake_id)
+        publish_note = f"\n\n✅ 已发布 {len(published_entries)} 份身份化材料，分析插件与下载入口按材料身份取文件。"
+    else:
+        publish_note = (
+            "\n\n⚠️ 材料暂未发布：存在归一化重名冲突/被拒绝成员/容量超限。"
+            "原始材料已保留在暂存区，请在预览中修正冲突后重试发布。"
         )
 
-    # 整理文件集合 输出消息
-    files = glob.glob(f"{target_path_base}/**/*", recursive=True)
-    moved_files = [fp for fp in files]
+    # 把已发布材料的实体路径整理成清单（供界面展示，访问仍以材料身份为准）
+    moved_files = [e["physical_path"] for e in published_entries]
     max_file_to_show = 10
     if len(moved_files) > max_file_to_show:
         moved_files = moved_files[:max_file_to_show//2] + [f'... ( 📌省略{len(moved_files) - max_file_to_show}个文件的显示 ) ...'] + \
                       moved_files[-max_file_to_show//2:]
     moved_files_str = to_markdown_tabs(head=["文件"], tabs=[moved_files], omit_path=target_path_base)
+    preview_report = "\n\n```\n" + preview.to_report() + "\n```"
     chatbot.append(
         [
             "我上传了文件，请查收",
-            f"[Local Message] 收到以下文件 （上传到路径：{target_path_base}）: " +
+            f"[Local Message] 收到材料，接收批次 {preview.intake_id}（工作路径：{target_path_base}）: " +
             f"\n\n{moved_files_str}" +
+            preview_report +
+            publish_note +
             f"\n\n调用路径参数已自动修正到: \n\n{txt}" +
-            f"\n\n现在您点击任意函数插件时，以上文件将被作为输入参数" +
-            upload_msg,
+            f"\n\n现在您点击任意函数插件时，已发布材料将按材料身份作为输入参数。",
         ]
     )
 
+    # 输入区指向已发布材料所在目录（插件内部仍会通过材料身份做边界校验）
     txt, txt2 = target_path_base, ""
     if "浮动输入区" in checkboxes:
         txt, txt2 = txt2, txt
@@ -568,6 +720,8 @@ def on_file_uploaded(
                 "path": target_path_base,
                 "time": time.time(),
                 "time_str": time_tag,
+                "intake_id": preview.intake_id,
+                "material_ids": [e["material_id"] for e in published_entries],
             }
         }
     )
@@ -823,6 +977,13 @@ def is_the_upload_folder(string):
 
 def get_user(chatbotwithcookies:ChatBotWithCookies):
     return chatbotwithcookies._cookies.get("user_name", default_user_name)
+
+
+def get_user_default_name(chatbot:ChatBotWithCookies=None):
+    """从 chatbot 取用户名；未提供时返回默认用户名。"""
+    if chatbot is not None:
+        return get_user(chatbot)
+    return default_user_name
 
 
 class ProxyNetworkActivate:

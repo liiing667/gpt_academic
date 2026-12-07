@@ -325,6 +325,12 @@ AUTOGEN_USE_DOCKER = False
 # 临时的上传文件夹位置，请尽量不要修改
 PATH_PRIVATE_UPLOAD = "private_upload"
 
+# 单次材料接收（上传/压缩包展开后）允许的最大字节数；None 表示不限制
+MATERIAL_MAX_BYTES = 200 * 1024 * 1024
+
+# 单次材料接收允许的最大成员（文件）数量；None 表示不限制
+MATERIAL_MAX_MEMBERS = 2000
+
 
 # 日志文件夹的位置，请尽量不要修改
 PATH_LOGGING = "gpt_log"

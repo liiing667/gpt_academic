@@ -577,6 +577,27 @@ def get_files_from_everything(txt, type): # type='.md'
         # 本地路径，递归搜索
         project_folder = txt
         file_manifest = [f for f in glob.glob(f'{project_folder}/**/*'+type, recursive=True)]
+        # 访问边界：递归结果可能包含用户目录里的符号链接、指向他人文件的条目。
+        # 分析插件与下载入口必须按同一材料身份取文件，这里逐文件做身份化授权，
+        # 未登记为当前用户材料、符号链接、真实来源越界的文件一律剔除。
+        try:
+            from toolbox import get_current_material_user, resolve_material_path
+            # 尽力从调用上下文取得用户；取不到时退化为默认用户，边界依旧生效
+            user_name = get_current_material_user()
+            authorized = []
+            for f in file_manifest:
+                try:
+                    authorized.append(resolve_material_path(user_name, f))
+                except Exception:
+                    # 链接/旧地址/导出副本/他人文件：拒绝，不进入插件输入
+                    continue
+            file_manifest = authorized
+        except Exception:
+            # 身份化组件不可用时，退化为最保守策略：剔除一切符号链接
+            file_manifest = [
+                f for f in file_manifest
+                if not os.path.islink(f) and not os.path.islink(os.path.dirname(f))
+            ]
         if len(file_manifest) == 0:
             success = False
     else:
