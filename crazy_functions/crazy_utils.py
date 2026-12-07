@@ -340,15 +340,25 @@ def request_gpt_model_multi_threads_with_very_awesome_ui_and_high_efficiency(
             break
 
     # 异步任务结束
+    # 注意：inputs_show_user_array 只是展示标签，可能比真实子任务短。
+    # 不能直接 zip(label, future)，否则标签列表较短时，后面已经完成的
+    # 子任务会从汇总结果里消失。这里始终按 futures 的完整长度收集结果，
+    # 缺少标签时使用稳定的索引标签兜底。
+    def _show_user_at(index):
+        if index < len(inputs_show_user_array) and inputs_show_user_array[index]:
+            return inputs_show_user_array[index]
+        return f"子任务 {index + 1}"
+
     gpt_response_collection = []
-    for inputs_show_user, f in zip(inputs_show_user_array, futures):
-        gpt_res = f.result()
-        gpt_response_collection.extend([inputs_show_user, gpt_res])
+    for index, future in enumerate(futures):
+        gpt_res = future.result()
+        gpt_response_collection.extend([_show_user_at(index), gpt_res])
 
     # 是否在结束时，在界面上显示结果
     if show_user_at_complete:
-        for inputs_show_user, f in zip(inputs_show_user_array, futures):
-            gpt_res = f.result()
+        for index, future in enumerate(futures):
+            inputs_show_user = _show_user_at(index)
+            gpt_res = future.result()
             chatbot.append([inputs_show_user, gpt_res])
             yield from update_ui(chatbot=chatbot, history=[]) # 刷新界面
             time.sleep(0.5)

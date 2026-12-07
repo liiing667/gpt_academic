@@ -17,10 +17,19 @@ from crazy_functions.doc_fns.conversation_doc.word_doc import  convert_markdown_
 class DocumentFormatter(ABC):
     """文档格式化基类，定义文档格式化的基本接口"""
 
-    def __init__(self, final_summary: str, file_summaries_map: Dict, failed_files: List[Tuple]):
+    def __init__(
+        self,
+        final_summary: str,
+        file_summaries_map: Dict,
+        failed_files: List[Tuple],
+        audit_report: str = "",
+    ):
         self.final_summary = final_summary
         self.file_summaries_map = file_summaries_map
         self.failed_files = failed_files
+        # 分片计划/执行审计（预算解释、来源锚点、漏片/重复/超预算检查）：
+        # 与最终报告一起保存，保证用户能从报告回到原文位置。
+        self.audit_report = audit_report or ""
 
     @abstractmethod
     def format_failed_files(self) -> str:
@@ -270,6 +279,12 @@ class WordFormatter(DocumentFormatter):
         self._add_content(convert_markdown_to_word(self.final_summary))
         self.doc.add_paragraph()
 
+        # 添加分片计划/执行审计（包含预算解释与原文定位）
+        if self.audit_report:
+            self._add_heading("分片执行审计与原文定位", 1)
+            self._add_content(convert_markdown_to_word(self.audit_report))
+            self.doc.add_paragraph()
+
         # 添加失败文件列表（如果有）
         if self.failed_files:
             self.format_failed_files()
@@ -337,6 +352,12 @@ class MarkdownFormatter(DocumentFormatter):
             "\n## 总体摘要",
             self.final_summary
         ]
+
+        if self.audit_report:
+            document.extend([
+                "\n## 分片执行审计与原文定位",
+                self.audit_report,
+            ])
 
         if self.failed_files:
             document.append(self.format_failed_files())
@@ -800,6 +821,7 @@ class HtmlFormatter(DocumentFormatter):
                     <h2><span class="icon">📋</span> 总体摘要</h2>
                     <p>{self.md.convert(self.final_summary)}</p>
                 </div>
+                {self.format_audit()}
                 {self.format_failed_files()}
                 <div class="details">
                     <h2><span class="icon">📚</span> 各文件详细总结</h2>
@@ -810,3 +832,13 @@ class HtmlFormatter(DocumentFormatter):
         </body>
         </html>
         """
+
+    def format_audit(self) -> str:
+        if not self.audit_report:
+            return ""
+        return (
+            '<div class="summary">'
+            '<h2><span class="icon">🧭</span> 分片执行审计与原文定位</h2>'
+            f"{self.md.convert(self.audit_report)}"
+            "</div>"
+        )

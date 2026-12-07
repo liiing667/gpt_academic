@@ -22,7 +22,9 @@ def clip_history(inputs, history, tokenizer, max_token_limit):
     """
     import numpy as np
 
-    input_token_num = get_token_num(inputs)
+    # 注意：get_token_num 需要分词器参数。以前这里漏传 tokenizer，
+    # 导致常规历史裁剪在运行时直接 TypeError。
+    input_token_num = get_token_num(inputs, tokenizer)
 
     if max_token_limit < 5000:
         output_token_expect = 256  # 4k & 2k models
@@ -48,11 +50,11 @@ def clip_history(inputs, history, tokenizer, max_token_limit):
 
     everything = [""]
     everything.extend(history)
-    n_token = get_token_num("\n".join(everything))
-    everything_token = [get_token_num(e) for e in everything]
+    n_token = get_token_num("\n".join(everything), tokenizer)
+    everything_token = [get_token_num(e, tokenizer) for e in everything]
 
     # 截断时的颗粒度
-    delta = max(everything_token) // 16
+    delta = max(1, max(everything_token) // 16)
 
     while n_token > max_token_limit:
         where = np.argmax(everything_token)
@@ -61,8 +63,8 @@ def clip_history(inputs, history, tokenizer, max_token_limit):
         everything[where] = tokenizer.decode(clipped_encoded)[
             :-1
         ]  # -1 to remove the may-be illegal char
-        everything_token[where] = get_token_num(everything[where])
-        n_token = get_token_num("\n".join(everything))
+        everything_token[where] = get_token_num(everything[where], tokenizer)
+        n_token = get_token_num("\n".join(everything), tokenizer)
 
     history = everything[1:]
     return history

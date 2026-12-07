@@ -23,8 +23,29 @@ class Document_Conversation_Wrap(GptAcademicPluginTemplate):
         gui_definition = {
             "main_input":
                 ArgProperty(title="已上传的文件", description="上传文件后自动填充", default_value="", type="string").model_dump_json(),
-            "searxng_url":
+            "advanced_arg":
                 ArgProperty(title="对材料提问", description="提问", default_value="", type="string").model_dump_json(), # 主输入，自动从输入框同步
+            "content_budget":
+                ArgProperty(
+                    title="每片正文预算（tokens）",
+                    description="留空则按模型上限自动解释预算；调整后会生成新的分片计划版本",
+                    default_value="",
+                    type="string",
+                ).model_dump_json(),
+            "plan_path":
+                ArgProperty(
+                    title="已编辑的分片计划（JSON 路径）",
+                    description="留空则自动生成；打开上次下载的计划、调整预算或修正漏片后，可在此处重新载入执行",
+                    default_value="",
+                    type="string",
+                ).model_dump_json(),
+            "resume_state_path":
+                ArgProperty(
+                    title="重开批次（批次状态 JSON 路径）",
+                    description="留空则不重开；填入上次保存的批次状态后，只核对计划、结果与原文定位，不重新执行",
+                    default_value="",
+                    type="string",
+                ).model_dump_json(),
         }
         return gui_definition
 
