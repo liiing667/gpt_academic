@@ -116,6 +116,9 @@ def ArgsGeneralWrapper(f):
             'temperature': temperature,
             'user_name': user_name,
         })
+        # 记录本次请求发起时的对话纪元，用于识别“恢复对话之前发出、恢复之后才晚到”的旧请求
+        from shared_utils.conversation_state import begin_request
+        cookies['conversation_epoch'] = begin_request(user_name)
         llm_kwargs = {
             'api_key': cookies['api_key'],
             'llm_model': llm_model,
@@ -167,6 +170,19 @@ def update_ui(chatbot:ChatBotWithCookies, history:list, msg:str="正常", **kwar
         chatbot, ChatBotWithCookies
     ), "在传递chatbot的过程中不要将其丢弃。必要时, 可用clear将其清空, 然后用for+append循环重新赋值。"
     cookies = chatbot.get_cookies()
+    # 迟到旧请求拦截：若该请求发起后对话被“确认恢复”更新过（纪元已变），
+    # 则不允许它把过期历史写回刚恢复的对话，改为写回确认历史快照，且不改写对话显示。
+    from shared_utils.conversation_state import resolve_ui_update
+    history, stale_request = resolve_ui_update(
+        cookies.get("user_name", default_user_name),
+        cookies.get("conversation_epoch", None),
+        history,
+    )
+    if stale_request:
+        cookies.update({"history": history})
+        json_history = json.dumps([str(h) for h in history], ensure_ascii=False)
+        yield cookies, gradio.update(), json_history, "已拦截迟到的旧请求写入（对话已被恢复操作更新）"
+        return
     # 备份一份History作为记录
     cookies.update({"history": history})
     # 解决插件锁定时的界面显示问题

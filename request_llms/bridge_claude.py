@@ -271,7 +271,13 @@ def generate_payload(inputs, llm_kwargs, history, system_prompt, image_paths):
                 messages.append(what_i_have_asked)
                 messages.append(what_gpt_answer)
             else:
-                messages[-1]['content'][0]['text'] = what_gpt_answer['content'][0]['text']
+                # 空用户轮次（异常轮次）：修复为占位内容，而不是覆盖前一条消息（前一条可能是系统消息）
+                from shared_utils.conversation_restore import repair_or_drop_empty_user_turn
+                repaired = repair_or_drop_empty_user_turn(what_gpt_answer["content"][0]["text"], timeout_bot_msg)
+                if repaired is None: continue
+                what_i_have_asked["content"][0]["text"], what_gpt_answer["content"][0]["text"] = repaired
+                messages.append(what_i_have_asked)
+                messages.append(what_gpt_answer)
 
     if any([llm_kwargs['llm_model'] == model for model in Claude_3_Models]) and image_paths:
         what_i_ask_now = {}

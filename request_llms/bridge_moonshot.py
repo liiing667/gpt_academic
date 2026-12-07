@@ -59,7 +59,13 @@ class MoonShotInit:
                     messages.append(what_i_have_asked)
                     messages.append(what_gpt_answer)
                 else:
-                    messages[-1]['content'] = what_gpt_answer['content']
+                    # 空用户轮次（异常轮次）：修复为占位内容，而不是覆盖前一条消息（前一条可能是系统消息）
+                    from shared_utils.conversation_restore import repair_or_drop_empty_user_turn
+                    repaired = repair_or_drop_empty_user_turn(what_gpt_answer["content"])
+                    if repaired is None: continue
+                    what_i_have_asked["content"], what_gpt_answer["content"] = repaired
+                    messages.append(what_i_have_asked)
+                    messages.append(what_gpt_answer)
         return messages
 
     def _analysis_content(self, chuck):

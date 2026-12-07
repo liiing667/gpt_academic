@@ -1,9 +1,19 @@
 import re
+import os
+import json
 from toolbox import CatchException, update_ui, promote_file_to_downloadzone, get_log_folder, get_user, update_ui_latest_msg
 from crazy_functions.plugin_template.plugin_class_template import GptAcademicPluginTemplate, ArgProperty
+from shared_utils.conversation_restore import (
+    parse_chat_archive, ChatArchiveCorrupted,
+)
+from shared_utils.conversation_state import confirm_restore
 from loguru import logger
 
 f_prefix = 'GPT-Academic对话存档'
+
+# 载入对话存档的确认/取消指令（确认前不会改变原有对话）
+CONFIRM_RESTORE_KEYWORDS = ("确认载入", "确认恢复", "确认", "confirm")
+CANCEL_RESTORE_KEYWORDS = ("取消载入", "取消恢复", "取消", "cancel")
 
 def write_chat_to_file_legacy(chatbot, history=None, file_name=None):
     """
@@ -229,28 +239,105 @@ def gen_file_preview(file_name):
         return ""
 
 def read_file_to_chat(chatbot, history, file_name):
-    with open(file_name, 'r', encoding='utf8') as f:
-        file_content = f.read()
-    from bs4 import BeautifulSoup
-    soup = BeautifulSoup(file_content, 'lxml')
-    # 提取QaBox信息
+    """
+    解析存档并应用到当前对话（先完整解析，成功后才修改，损坏时不会清空/污染当前对话）。
+    异常轮次（如空用户轮次）会被自动修复并留痕，见 shared_utils/conversation_restore.py。
+    """
+    interpretation = parse_chat_archive(file_name)  # 纯解析，失败抛 ChatArchiveCorrupted，无副作用
+    confirmed_history = interpretation.repaired_history()
     chatbot.clear()
-    qa_box_list = []
-    qa_boxes = soup.find_all("div", class_="QaBox")
-    for box in qa_boxes:
-        question = box.find("div", class_="Question").get_text(strip=False)
-        answer = box.find("div", class_="Answer").get_text(strip=False)
-        qa_box_list.append({"Question": question, "Answer": answer})
+    for question, answer in interpretation.display_pairs:
         chatbot.append([question, answer])
-    # 提取historyBox信息
-    history_box_list = []
-    history_boxes = soup.find_all("div", class_="historyBox")
-    for box in history_boxes:
-        entry = box.find("div", class_="entry").get_text(strip=False)
-        history_box_list.append(entry)
-    history = history_box_list
-    chatbot.append([None, f"[Local Message] 载入对话{len(qa_box_list)}条，上下文{len(history)}条。"])
-    return chatbot, history
+    chatbot.append([None, f"[Local Message] 载入对话{len(interpretation.display_pairs)}条，上下文{len(confirmed_history)}条。"])
+    return chatbot, confirmed_history
+
+
+def _pending_restore_path(user):
+    return os.path.join(get_log_folder(user, plugin_name='chat_history'), 'pending_restore.json')
+
+
+def _save_pending_restore(user, payload):
+    with open(_pending_restore_path(user), 'w', encoding='utf8') as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def _load_pending_restore(user):
+    try:
+        with open(_pending_restore_path(user), 'r', encoding='utf8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _drop_pending_restore(user):
+    try:
+        os.remove(_pending_restore_path(user))
+    except OSError:
+        pass
+
+
+def preview_archive_restore(chatbot, file_name):
+    """
+    第一阶段（预览）：解析存档，生成可审阅的角色/轮次报告与修复方案，
+    并把“待确认历史”暂存。此阶段不修改当前对话历史，仅在界面上追加一条本地预览消息。
+    """
+    user = get_user(chatbot)
+    interpretation = parse_chat_archive(file_name)  # 损坏时抛 ChatArchiveCorrupted
+    confirmed_history = interpretation.repaired_history()
+    _save_pending_restore(user, {
+        "source_file": interpretation.source_file,
+        "file_hash": interpretation.file_hash,
+        "display_pairs": interpretation.display_pairs,
+        "confirmed_history": confirmed_history,
+        "anomalies": interpretation.anomalies,
+    })
+    report = interpretation.report_markdown()
+    n_fix = sum(1 for t in interpretation.turns if t.repaired)
+    report += (
+        f"\n\n---\n以上为存档解释与修复方案（共修复 {n_fix} 个异常轮次）。"
+        f"\n- 输入 `确认载入` 并再次点击本插件：应用该存档（当前对话将被替换）；"
+        f"\n- 输入 `取消载入`：放弃本次恢复，当前对话保持不变。"
+    )
+    chatbot.append([None, f"[Local Message] {report}"])
+    return interpretation
+
+
+def confirm_archive_restore(chatbot, history):
+    """
+    第二阶段（确认）：把预览阶段暂存的“确认历史”应用到当前对话。
+    恢复后登记新的对话纪元，保证恢复、后续模型请求和重新存档使用同一份确认历史，
+    且恢复前发出的旧请求晚到时无法写进刚恢复的对话。
+    """
+    user = get_user(chatbot)
+    pending = _load_pending_restore(user)
+    if pending is None:
+        chatbot.append([None, "[Local Message] 没有待确认的对话存档。请先执行“载入对话历史存档”并查看预览。"])
+        return chatbot, history, False
+    # 校验存档文件在预览后未被替换或篡改
+    from shared_utils.conversation_restore import _sha1_of_file
+    try:
+        current_hash = _sha1_of_file(pending["source_file"])
+    except Exception:
+        current_hash = None
+    if current_hash != pending.get("file_hash"):
+        _drop_pending_restore(user)
+        chatbot.append([None, "[Local Message] 存档文件在预览后已发生变化，本次恢复已作废。"
+                              "请重新执行“载入对话历史存档”。当前对话未被修改。"])
+        return chatbot, history, False
+
+    display_pairs = [list(p) for p in pending["display_pairs"]]
+    confirmed_history = list(pending["confirmed_history"])  # 同一份确认历史
+    chatbot.clear()
+    for question, answer in display_pairs:  # 原始展示内容原样恢复
+        chatbot.append([question, answer])
+    n_fix = len(pending.get("anomalies", []))
+    chatbot.append([None, f"[Local Message] 已恢复对话{len(display_pairs)}条，上下文{len(confirmed_history)}条"
+                          f"（含 {n_fix} 处异常修复记录）。"])
+    # 登记确认历史并推进纪元；把新纪元写回 cookies，使本次恢复自身的刷新不被误判为过期
+    new_epoch = confirm_restore(user, confirmed_history, chatbot.get_list())
+    chatbot.get_cookies()['conversation_epoch'] = new_epoch
+    _drop_pending_restore(user)
+    return chatbot, confirmed_history, True
 
 @CatchException
 def 对话历史存档(txt, llm_kwargs, plugin_kwargs, chatbot, history, system_prompt, user_request):
@@ -325,6 +412,20 @@ def 载入对话历史存档(txt, llm_kwargs, plugin_kwargs, chatbot, history, s
     system_prompt   给gpt的静默提醒
     user_request    当前用户的请求信息（IP地址等）
     """
+    txt_strip = (txt or "").strip()
+
+    # 第二阶段：确认 / 取消 恢复
+    if txt_strip in CONFIRM_RESTORE_KEYWORDS:
+        chatbot, history, restored = confirm_archive_restore(chatbot, history)
+        yield from update_ui(chatbot=chatbot, history=history) # 刷新界面
+        return
+    if txt_strip in CANCEL_RESTORE_KEYWORDS:
+        _drop_pending_restore(get_user(chatbot))
+        chatbot.append([None, "[Local Message] 已取消载入对话存档，当前对话未被修改。"])
+        yield from update_ui(chatbot=chatbot, history=history) # 刷新界面
+        return
+
+    # 第一阶段：解析存档并生成可审阅预览（此阶段不改变原有对话历史）
     from crazy_functions.crazy_utils import get_files_from_everything
     success, file_manifest, _ = get_files_from_everything(txt, type='.html')
 
@@ -342,10 +443,15 @@ def 载入对话历史存档(txt, llm_kwargs, plugin_kwargs, chatbot, history, s
         return
 
     try:
-        chatbot, history = read_file_to_chat(chatbot, history, file_manifest[0])
+        preview_archive_restore(chatbot, file_manifest[0])
         yield from update_ui(chatbot=chatbot, history=history) # 刷新界面
-    except:
-        chatbot.append([f"载入对话历史文件", f"对话历史文件损坏！"])
+    except ChatArchiveCorrupted as e:
+        # 损坏存档：仅在界面提示，当前对话与历史保持原样
+        chatbot.append([f"载入对话历史文件", f"[Local Message] 对话历史文件损坏：{e}\n\n当前对话未被修改。"])
+        yield from update_ui(chatbot=chatbot, history=history) # 刷新界面
+        return
+    except Exception as e:
+        chatbot.append([f"载入对话历史文件", f"[Local Message] 对话历史文件损坏！（{e}）\n\n当前对话未被修改。"])
         yield from update_ui(chatbot=chatbot, history=history) # 刷新界面
         return
 
